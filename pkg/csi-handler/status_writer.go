@@ -4,53 +4,50 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
+	"slices"
 	"sort"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 )
 
 const fieldManager = "csi-external-health-monitor-controller"
 
-// Called only when the condition set changed, so the transition time is always fresh.
-func buildHealthStatus(desired []v1.VolumeHealthCondition) *v1.VolumeHealthStatus {
-	now := metav1.Now()
-	return &v1.VolumeHealthStatus{
-		HealthConditions:   desired,
-		LastTransitionTime: now,
-	}
+// Written when a health-capable driver reports no adverse condition, because
+// an empty list means that no health information is available. These are the
+// values the kubelet writes for node-reported health.
+func healthyConditions() []v1.VolumeHealthCondition {
+	return []v1.VolumeHealthCondition{{
+		Status:  v1.VolumeHealthHealthy,
+		Reason:  "VolumeHealthy",
+		Message: "Volume is healthy",
+	}}
 }
 
-// The returned bool reports whether the write actually persisted. The API
-// server accepts the patch but drops healthStatus when the CSIVolumeHealth
-// feature gate is disabled, and a dropped write must not be recorded as
-// applied, because the checker would then believe the conditions were written
-// and stay silent for this PVC even after the gate is enabled.
+// Empty desired conditions clear the field.
+//
+// The returned bool is false if the API server dropped the write (see healthFeature).
 func (checker *PVHealthConditionChecker) patchPVCHealthStatus(
 	ctx context.Context,
 	pvc *v1.PersistentVolumeClaim,
-	status *v1.VolumeHealthStatus,
+	desired []v1.VolumeHealthCondition,
 ) (bool, error) {
-	// A nil/empty status serializes to null, clearing the field server-side.
-	var healthValue interface{}
-	if status != nil && len(status.HealthConditions) > 0 {
-		healthValue = status
+	if len(desired) > 0 && pvc.Status.HealthStatus == nil && checker.healthFeature.disabled() {
+		return false, nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, checker.timeout)
 	defer cancel()
 
-	var desired []v1.VolumeHealthCondition
-	if status != nil {
-		desired = normalizeConditions(status.HealthConditions)
-	}
+	desired = normalizeConditions(desired)
 
 	pvcs := checker.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace)
 	var updated *v1.PersistentVolumeClaim
+	var addsField bool
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current, err := pvcs.Get(ctx, pvc.Name, metav1.GetOptions{})
 		if err != nil {
@@ -62,38 +59,32 @@ func (checker *PVHealthConditionChecker) patchPVCHealthStatus(
 		if current.Spec.VolumeName != pvc.Spec.VolumeName {
 			return fmt.Errorf("PVC %s/%s changed binding from PV %q to %q while updating health status", pvc.Namespace, pvc.Name, pvc.Spec.VolumeName, current.Spec.VolumeName)
 		}
+		addsField = len(desired) > 0 && current.Status.HealthStatus == nil
 
-		if healthValue == nil {
-			if current.Status.HealthStatus == nil {
+		var healthStatus *v1.VolumeHealthStatus
+		if len(desired) > 0 {
+			if conditionsEqual(pvcHealthConditions(current), desired) {
 				updated = current
 				return nil
 			}
-		} else if conditionsEqual(pvcHealthConditions(current), desired) {
+			healthStatus = &v1.VolumeHealthStatus{
+				HealthConditions:   desired,
+				LastTransitionTime: metav1.Now(),
+			}
+		} else if current.Status.HealthStatus == nil {
 			updated = current
 			return nil
 		}
 
-		metadata := map[string]interface{}{
-			"resourceVersion": current.ResourceVersion,
-		}
-		if current.UID != "" {
-			metadata["uid"] = current.UID
-		}
-		patch := map[string]interface{}{
-			"metadata": metadata,
-			"status": map[string]interface{}{
-				"healthStatus": healthValue,
-			},
-		}
-		data, err := json.Marshal(patch)
+		data, err := createHealthStatusPatch(current, healthStatus)
 		if err != nil {
-			return fmt.Errorf("failed to marshal health status patch: %w", err)
+			return err
 		}
 
 		updated, err = pvcs.Patch(
 			ctx,
 			pvc.Name,
-			types.MergePatchType,
+			types.StrategicMergePatchType,
 			data,
 			metav1.PatchOptions{FieldManager: fieldManager},
 			"status",
@@ -104,21 +95,44 @@ func (checker *PVHealthConditionChecker) patchPVCHealthStatus(
 		return false, fmt.Errorf("failed to patch health status for PVC %s/%s: %w", pvc.Namespace, pvc.Name, err)
 	}
 
-	if healthValue == nil {
-		// A clearing patch cannot probe the feature gate.
+	if !addsField {
+		// Only a write that adds the field can be dropped.
 		return true, nil
 	}
 	if updated.Status.HealthStatus == nil {
 		checker.recordDroppedStatusWrite()
-		if checker.fieldDropped.CompareAndSwap(false, true) {
-			klog.FromContext(ctx).Info("The API server dropped the healthStatus field, the CSIVolumeHealth feature gate appears to be disabled; health status will not be visible on PVCs", "pvc", klog.KObj(pvc))
+		if checker.healthFeature.markDisabled() {
+			klog.FromContext(ctx).Info("The API server dropped the healthStatus field, the CSIVolumeHealth feature gate appears to be disabled; health status will not be visible on PVCs", "pvc", klog.KObj(pvc), "retryInterval", droppedFieldRetryInterval)
 		}
 		return false, nil
 	}
-	if checker.fieldDropped.CompareAndSwap(true, false) {
+	if checker.healthFeature.markEnabled() {
 		klog.FromContext(ctx).Info("The API server is persisting the healthStatus field again", "pvc", klog.KObj(pvc))
 	}
 	return true, nil
+}
+
+func createHealthStatusPatch(current *v1.PersistentVolumeClaim, healthStatus *v1.VolumeHealthStatus) ([]byte, error) {
+	oldData, err := json.Marshal(v1.PersistentVolumeClaim{Status: current.Status})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal current PVC status: %w", err)
+	}
+
+	newStatus := current.Status
+	newStatus.HealthStatus = healthStatus
+	newData, err := json.Marshal(v1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{UID: current.UID, ResourceVersion: current.ResourceVersion},
+		Status:     newStatus,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal new PVC status: %w", err)
+	}
+
+	patch, err := strategicpatch.CreateTwoWayMergePatch(oldData, newData, v1.PersistentVolumeClaim{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create health status patch: %w", err)
+	}
+	return patch, nil
 }
 
 func pvcHealthConditions(pvc *v1.PersistentVolumeClaim) []v1.VolumeHealthCondition {
@@ -144,8 +158,18 @@ func normalizeConditions(in []v1.VolumeHealthCondition) []v1.VolumeHealthConditi
 	return out
 }
 
-// Compares status, reason, and message. A message-only change still triggers a patch.
-// Inputs must be normalized first.
+// Ignores messages, like the kubelet does. Inputs must be normalized first.
 func conditionsEqual(a, b []v1.VolumeHealthCondition) bool {
-	return reflect.DeepEqual(a, b)
+	return slices.EqualFunc(a, b, func(x, y v1.VolumeHealthCondition) bool {
+		return x.Status == y.Status && x.Reason == y.Reason
+	})
+}
+
+func hasAdverseConditions(conditions []v1.VolumeHealthCondition) bool {
+	for _, c := range conditions {
+		if c.Status != v1.VolumeHealthHealthy {
+			return true
+		}
+	}
+	return false
 }

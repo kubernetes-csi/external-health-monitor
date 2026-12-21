@@ -2,7 +2,9 @@ package csi_handler
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,63 +159,150 @@ func Test_csiHealthClient_ControllerGetVolumeHealth(t *testing.T) {
 	}
 }
 
-func Test_mapVolumeHealthErrorType(t *testing.T) {
+func Test_csiHealthClient_ControllerGetVolumeHealthRejectsInvalidResponse(t *testing.T) {
+	drv, csiConn := mock.StartFakeDriver(t)
+	handler := NewCSIHealthClient(csiConn, 15*time.Second)
+
 	tests := []struct {
-		name   string
-		in     csi.VolumeHealthErrorType
-		want   v1.VolumeHealthStatusType
-		wantOK bool
+		name string
+		resp *csi.ControllerGetVolumeHealthResponse
 	}{
-		{"inaccessible", csi.VolumeHealthErrorType_INACCESSIBLE, v1.VolumeHealthInaccessible, true},
-		{"dataloss", csi.VolumeHealthErrorType_DATA_LOSS, v1.VolumeHealthDataLoss, true},
-		{"degraded", csi.VolumeHealthErrorType_DEGRADED, v1.VolumeHealthDegraded, true},
-		// The CSI spec requires ignoring values the CO does not know about.
-		{"unknown", csi.VolumeHealthErrorType_UNKNOWN_VOLUME_HEALTH_TYPE, "", false},
-		{"future", csi.VolumeHealthErrorType(99), "", false},
+		{"missing volume health", &csi.ControllerGetVolumeHealthResponse{}},
+		{"health for another volume", &csi.ControllerGetVolumeHealthResponse{VolumeHealth: mock.HealthyVolumeHealth("2")}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := mapVolumeHealthErrorType(tt.in)
-			if got != tt.want || ok != tt.wantOK {
-				t.Errorf("mapVolumeHealthErrorType(%v) = (%v, %v), want (%v, %v)", tt.in, got, ok, tt.want, tt.wantOK)
+			drv.Controller.SetGetVolumeHealth("1", tt.resp, nil)
+			if got, err := handler.ControllerGetVolumeHealth(context.Background(), "1"); err == nil {
+				t.Errorf("ControllerGetVolumeHealth() = %v, want an error rather than a recovery", got)
 			}
 		})
 	}
 }
 
-func Test_volumeHealthToResultSeparatesUnknownEntries(t *testing.T) {
+func Test_mapVolumeHealthErrorType(t *testing.T) {
+	tests := []struct {
+		name string
+		in   csi.VolumeHealthErrorType
+		want v1.VolumeHealthStatusType
+	}{
+		{"inaccessible", csi.VolumeHealthErrorType_INACCESSIBLE, v1.VolumeHealthInaccessible},
+		{"dataloss", csi.VolumeHealthErrorType_DATA_LOSS, v1.VolumeHealthDataLoss},
+		{"degraded", csi.VolumeHealthErrorType_DEGRADED, v1.VolumeHealthDegraded},
+		{"unknown", csi.VolumeHealthErrorType_UNKNOWN_VOLUME_HEALTH_TYPE, v1.VolumeHealthUnknown},
+		{"future", csi.VolumeHealthErrorType(99), v1.VolumeHealthUnknown},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := mapVolumeHealthErrorType(tt.in); got != tt.want {
+				t.Errorf("mapVolumeHealthErrorType(%v) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_volumeHealthToResultMapsUnknownEntries(t *testing.T) {
 	mixed := &csi.VolumeHealth{
 		VolumeId: "1",
 		HealthStatuses: []*csi.VolumeHealth_VolumeHealthEntry{
 			{Status: csi.VolumeHealthErrorType_DEGRADED, Reason: "SlowIO"},
-			{Status: csi.VolumeHealthErrorType(99), Reason: "FromTheFuture", Message: "flux capacitor"},
+			{Status: csi.VolumeHealthErrorType(99), Reason: "MultipathLoss", Message: "1 of 4 paths down"},
+			{Status: csi.VolumeHealthErrorType_UNKNOWN_VOLUME_HEALTH_TYPE, Reason: "Unset"},
 		},
 	}
 	got := volumeHealthToResult(mixed)
-	want := []v1.VolumeHealthCondition{{Status: v1.VolumeHealthDegraded, Reason: "SlowIO"}}
-	if !reflect.DeepEqual(got.Conditions, want) {
-		t.Errorf("mixed entries = %v, want %v", got.Conditions, want)
+	want := &VolumeHealthResult{
+		Conditions: []v1.VolumeHealthCondition{
+			{Status: v1.VolumeHealthDegraded, Reason: "SlowIO"},
+			{Status: v1.VolumeHealthUnknown, Reason: "MultipathLoss", Message: "1 of 4 paths down"},
+			{Status: v1.VolumeHealthUnknown, Reason: "Unset"},
+		},
+		// Enum values without a name in this build surface as the decimal number.
+		UnknownStatuses: []string{"99", "UNKNOWN_VOLUME_HEALTH_TYPE"},
 	}
-	// Enum values without a name in this build surface as the decimal number.
-	wantUnknown := []UnknownCondition{{Status: "99", Reason: "FromTheFuture", Message: "flux capacitor"}}
-	if !reflect.DeepEqual(got.Unknown, wantUnknown) {
-		t.Errorf("mixed unknown entries = %v, want %v", got.Unknown, wantUnknown)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("volumeHealthToResult() = %+v, want %+v", got, want)
 	}
+}
 
-	unknownOnly := &csi.VolumeHealth{
-		VolumeId: "1",
-		HealthStatuses: []*csi.VolumeHealth_VolumeHealthEntry{
-			{Status: csi.VolumeHealthErrorType_UNKNOWN_VOLUME_HEALTH_TYPE, Reason: "FromTheFuture"},
+// Each case would otherwise make the API server reject the whole PVC status patch.
+func Test_volumeHealthToResultSanitizesEntries(t *testing.T) {
+	entry := func(status csi.VolumeHealthErrorType, reason, message string) *csi.VolumeHealth_VolumeHealthEntry {
+		return &csi.VolumeHealth_VolumeHealthEntry{Status: status, Reason: reason, Message: message}
+	}
+	// One byte over the limit, in the middle of a 3-byte rune.
+	longMessage := strings.Repeat("a", maxMessageLen-2) + "€"
+	limitMessage := strings.Repeat("a", maxMessageLen)
+
+	tests := []struct {
+		name    string
+		entries []*csi.VolumeHealth_VolumeHealthEntry
+		want    []v1.VolumeHealthCondition
+	}{
+		{
+			name: "invalid reasons are replaced",
+			entries: []*csi.VolumeHealth_VolumeHealthEntry{
+				entry(csi.VolumeHealthErrorType_DEGRADED, "", ""),
+				entry(csi.VolumeHealthErrorType_INACCESSIBLE, "Not Found", ""),
+				entry(csi.VolumeHealthErrorType_DATA_LOSS, strings.Repeat("A", maxReasonLen+1), ""),
+			},
+			want: []v1.VolumeHealthCondition{
+				{Status: v1.VolumeHealthDegraded, Reason: invalidReason},
+				{Status: v1.VolumeHealthInaccessible, Reason: invalidReason},
+				{Status: v1.VolumeHealthDataLoss, Reason: invalidReason},
+			},
+		},
+		{
+			name: "duplicates after mapping keep the first entry",
+			entries: []*csi.VolumeHealth_VolumeHealthEntry{
+				entry(csi.VolumeHealthErrorType_DEGRADED, "SlowIO", "first"),
+				entry(csi.VolumeHealthErrorType_DEGRADED, "SlowIO", "second"),
+				entry(csi.VolumeHealthErrorType(98), "New", "a"),
+				entry(csi.VolumeHealthErrorType(99), "New", "b"),
+				entry(csi.VolumeHealthErrorType_DEGRADED, "bad reason", ""),
+				entry(csi.VolumeHealthErrorType_DEGRADED, "", ""),
+			},
+			want: []v1.VolumeHealthCondition{
+				{Status: v1.VolumeHealthDegraded, Reason: "SlowIO", Message: "first"},
+				{Status: v1.VolumeHealthUnknown, Reason: "New", Message: "a"},
+				{Status: v1.VolumeHealthDegraded, Reason: invalidReason},
+			},
+		},
+		{
+			name: "long messages are truncated at a rune boundary",
+			entries: []*csi.VolumeHealth_VolumeHealthEntry{
+				entry(csi.VolumeHealthErrorType_DEGRADED, "SlowIO", longMessage),
+				entry(csi.VolumeHealthErrorType_DEGRADED, "AtLimit", limitMessage),
+			},
+			want: []v1.VolumeHealthCondition{
+				{Status: v1.VolumeHealthDegraded, Reason: "SlowIO", Message: strings.Repeat("a", maxMessageLen-2)},
+				{Status: v1.VolumeHealthDegraded, Reason: "AtLimit", Message: limitMessage},
+			},
 		},
 	}
-	got = volumeHealthToResult(unknownOnly)
-	if len(got.Conditions) != 0 {
-		t.Errorf("unknown-only entries = %v, want none", got.Conditions)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := volumeHealthToResult(&csi.VolumeHealth{VolumeId: "1", HealthStatuses: tt.entries})
+			if !reflect.DeepEqual(got.Conditions, tt.want) {
+				t.Errorf("conditions = %+v, want %+v", got.Conditions, tt.want)
+			}
+		})
 	}
-	wantUnknown = []UnknownCondition{{Status: "UNKNOWN_VOLUME_HEALTH_TYPE", Reason: "FromTheFuture"}}
-	if !reflect.DeepEqual(got.Unknown, wantUnknown) {
-		t.Errorf("unknown-only unknown entries = %v, want %v", got.Unknown, wantUnknown)
-	}
+
+	t.Run("conditions are capped in driver order", func(t *testing.T) {
+		// Descending, so the driver's order differs from sorted order.
+		var entries []*csi.VolumeHealth_VolumeHealthEntry
+		for i := maxHealthConditions + 3; i >= 0; i-- {
+			entries = append(entries, entry(csi.VolumeHealthErrorType_DEGRADED, fmt.Sprintf("Reason%02d", i), ""))
+		}
+		got := volumeHealthToResult(&csi.VolumeHealth{VolumeId: "1", HealthStatuses: entries}).Conditions
+		if len(got) != maxHealthConditions {
+			t.Fatalf("got %d conditions, want %d", len(got), maxHealthConditions)
+		}
+		if got[maxHealthConditions-1].Reason != "Reason04" {
+			t.Errorf("last kept condition = %q, want the 16th reported one", got[maxHealthConditions-1].Reason)
+		}
+	})
 }
 
 // Guards against reintroducing a single deadline around a whole listing

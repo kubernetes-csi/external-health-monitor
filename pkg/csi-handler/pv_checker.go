@@ -19,10 +19,7 @@ package csi_handler
 import (
 	"context"
 	"fmt"
-	"sort"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -31,13 +28,10 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 
 	"github.com/kubernetes-csi/external-health-monitor/pkg/metrics"
 )
-
-const eventReasonUnknownHealthCondition = "UnknownVolumeHealthCondition"
 
 // PVHealthConditionChecker probes controller-side volume health and reconciles it onto
 // pvc.status.healthStatus.
@@ -54,10 +48,6 @@ type PVHealthConditionChecker struct {
 
 	metrics *metrics.Metrics
 
-	// eventRecorder is only used for unknown-type conditions, which cannot
-	// be represented in pvc.status.healthStatus.
-	eventRecorder record.EventRecorder
-
 	// volumeStateMu guards volumes, which is mutated from the Get-mode workers
 	// and the List-mode goroutine.
 	volumeStateMu sync.Mutex
@@ -67,15 +57,12 @@ type PVHealthConditionChecker struct {
 	// remains the durable source of truth.
 	volumes map[string]volumeState
 
-	// fieldDropped tracks whether the API server is currently dropping
-	// healthStatus writes (CSIVolumeHealth disabled), so the condition is
-	// logged on transitions instead of on every write.
-	fieldDropped atomic.Bool
+	healthFeature healthFeature
 }
 
 // volumeState carries the in-process knowledge about one volume.
 type volumeState struct {
-	// unhealthy is true while the driver's latest report carried conditions.
+	// unhealthy is true while the driver's latest report carried adverse conditions.
 	unhealthy bool
 	// pending mirrors the last status write until the informer observes it.
 	pending *pendingWrite
@@ -96,7 +83,6 @@ func NewPVHealthConditionChecker(
 	pvcLister corelisters.PersistentVolumeClaimLister,
 	pvLister corelisters.PersistentVolumeLister,
 	healthMetrics *metrics.Metrics,
-	eventRecorder record.EventRecorder,
 ) *PVHealthConditionChecker {
 	return &PVHealthConditionChecker{
 		driverName:      name,
@@ -106,7 +92,6 @@ func NewPVHealthConditionChecker(
 		timeout:         timeout,
 		csiHealthClient: NewCSIHealthClient(conn, timeout),
 		metrics:         healthMetrics,
-		eventRecorder:   eventRecorder,
 		volumes:         map[string]volumeState{},
 	}
 }
@@ -169,11 +154,12 @@ func (checker *PVHealthConditionChecker) CheckControllerListVolumeHealth(ctx con
 	return nil
 }
 
-// No-op unless the volume is currently believed unhealthy or PVC status already
-// has stored health conditions from a previous controller run.
+// Drivers omit volumes without adverse conditions from the list, so an absent
+// volume is healthy. A previously unhealthy one is confirmed with Get, because
+// a paging gap would look the same as a recovery.
 func (checker *PVHealthConditionChecker) handleAbsentInListCycle(ctx context.Context, pvc *v1.PersistentVolumeClaim, volumeHandle string) error {
 	if !checker.needsAbsentVolumeConfirmation(pvc) {
-		return nil
+		return checker.reconcileAndTrack(ctx, pvc, &VolumeHealthResult{})
 	}
 
 	start := time.Now()
@@ -194,7 +180,7 @@ func (checker *PVHealthConditionChecker) GetVolumeHandle(pv *v1.PersistentVolume
 	return pv.Spec.CSI.VolumeHandle, nil
 }
 
-// In Get mode an empty health report clears the stored conditions immediately; the Get
+// In Get mode an empty health report marks the volume healthy immediately; the Get
 // RPC is authoritative.
 func (checker *PVHealthConditionChecker) CheckControllerVolumeHealth(ctx context.Context, pv *v1.PersistentVolume) error {
 	if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != checker.driverName {
@@ -256,37 +242,41 @@ func (checker *PVHealthConditionChecker) boundPVC(pv *v1.PersistentVolume) (*v1.
 // The driver's report is authoritative (overwrite, not merge), and a patch is issued only
 // when it differs from PVC status or a same-resourceVersion patch not yet seen by the informer.
 func (checker *PVHealthConditionChecker) reconcileAndTrack(ctx context.Context, pvc *v1.PersistentVolumeClaim, health *VolumeHealthResult) error {
-	checker.surfaceUnknownConditions(ctx, pvc, health.Unknown)
+	checker.recordUnknownStatuses(health.UnknownStatuses)
 
 	pvcKey := pvc.Namespace + "/" + pvc.Name
-	desired := normalizeConditions(health.Conditions)
+	adverse := normalizeConditions(health.Conditions)
 
 	// The gauge mirrors the driver's report, not the PVC write. It must stay
 	// current even when the API server rejects or drops the field.
-	checker.updateVolumeHealthGauge(pvc.Namespace, pvc.Name, desired)
+	checker.updateVolumeHealthGauge(pvc.Namespace, pvc.Name, adverse)
 
+	desired := adverse
+	if len(desired) == 0 {
+		desired = healthyConditions()
+	}
 	prev := checker.currentHealthConditions(pvcKey, pvc)
 
 	if !conditionsEqual(prev, desired) {
-		persisted, err := checker.patchPVCHealthStatus(ctx, pvc, buildHealthStatus(desired))
+		persisted, err := checker.patchPVCHealthStatus(ctx, pvc, desired)
 		if err != nil {
 			// Leave bookkeeping untouched so the next cycle retries the same transition.
 			return err
 		}
 		if !persisted {
-			// The API server dropped the field; treat like a failed write.
+			// The field is being dropped; treat like a failed write.
 			return nil
 		}
 		logger := klog.FromContext(ctx)
-		if len(desired) > 0 {
-			logger.V(2).Info("Marked volume as unhealthy", "pvc", klog.KObj(pvc), "conditions", desired)
+		if len(adverse) > 0 {
+			logger.V(2).Info("Marked volume as unhealthy", "pvc", klog.KObj(pvc), "conditions", adverse)
 		} else {
 			logger.V(2).Info("Marked volume as healthy", "pvc", klog.KObj(pvc))
 		}
 	}
 
 	checker.volumeStateMu.Lock()
-	state := volumeState{unhealthy: len(desired) > 0}
+	state := volumeState{unhealthy: len(adverse) > 0}
 	if !conditionsEqual(pvcHealthConditions(pvc), desired) {
 		// The informer has not observed the write yet; remember it until it does.
 		state.pending = &pendingWrite{resourceVersion: pvc.ResourceVersion, conditions: desired}
@@ -346,11 +336,13 @@ func (checker *PVHealthConditionChecker) needsAbsentVolumeConfirmation(pvc *v1.P
 		return true
 	}
 	if ok && state.pending != nil && state.pending.resourceVersion == pvc.ResourceVersion {
-		return len(state.pending.conditions) > 0
+		return hasAdverseConditions(state.pending.conditions)
 	}
-	return len(pvcHealthConditions(pvc)) > 0
+	return hasAdverseConditions(pvcHealthConditions(pvc))
 }
 
+// currentHealthConditions returns the conditions in the PVC's status, or those we
+// last patched if the informer has not caught up with that patch yet.
 func (checker *PVHealthConditionChecker) currentHealthConditions(pvcKey string, pvc *v1.PersistentVolumeClaim) []v1.VolumeHealthCondition {
 	current := pvcHealthConditions(pvc)
 
@@ -389,55 +381,28 @@ func (checker *PVHealthConditionChecker) recordDroppedStatusWrite() {
 	checker.metrics.RecordDroppedStatusWrite()
 }
 
-// The CSI spec forbids acting on unrecognized error types, and the status enum
-// cannot represent them, so they are surfaced as a PVC warning event instead.
-func (checker *PVHealthConditionChecker) surfaceUnknownConditions(ctx context.Context, pvc *v1.PersistentVolumeClaim, unknown []UnknownCondition) {
-	if len(unknown) == 0 {
+// Safe when metrics is nil.
+func (checker *PVHealthConditionChecker) recordUnknownStatuses(statuses []string) {
+	if checker.metrics == nil {
 		return
 	}
-	details := unknownConditionsDetails(unknown)
-	klog.FromContext(ctx).Info("CSI driver reported volume health conditions of a type unknown to this monitor", "pvc", klog.KObj(pvc), "conditions", details)
-	if checker.metrics != nil {
-		for _, u := range unknown {
-			checker.metrics.RecordUnknownCondition(u.Status)
-		}
+	for _, s := range statuses {
+		checker.metrics.RecordUnknownCondition(s)
 	}
-	if checker.eventRecorder == nil {
-		return
-	}
-	checker.eventRecorder.Event(pvc, v1.EventTypeWarning, eventReasonUnknownHealthCondition,
-		"The CSI driver reported volume health conditions of a type unknown to this monitor: "+details)
-}
-
-// Deterministic (sorted) so the event correlator can aggregate repeats.
-func unknownConditionsDetails(unknown []UnknownCondition) string {
-	entries := make([]string, 0, len(unknown))
-	for _, u := range unknown {
-		e := u.Status
-		if u.Reason != "" {
-			e += " (reason: " + u.Reason + ")"
-		}
-		if u.Message != "" {
-			e += ": " + u.Message
-		}
-		entries = append(entries, e)
-	}
-	sort.Strings(entries)
-	return strings.Join(entries, "; ")
 }
 
 // One gauge series per status while unhealthy; all removed on recovery. Safe when
 // metrics is nil.
-func (checker *PVHealthConditionChecker) updateVolumeHealthGauge(namespace, name string, desired []v1.VolumeHealthCondition) {
+func (checker *PVHealthConditionChecker) updateVolumeHealthGauge(namespace, name string, adverse []v1.VolumeHealthCondition) {
 	if checker.metrics == nil {
 		return
 	}
-	if len(desired) == 0 {
+	if len(adverse) == 0 {
 		checker.metrics.ClearVolumeHealth(namespace, name)
 		return
 	}
-	statuses := make([]string, 0, len(desired))
-	for _, c := range desired {
+	statuses := make([]string, 0, len(adverse))
+	for _, c := range adverse {
 		statuses = append(statuses, string(c.Status))
 	}
 	checker.metrics.SetVolumeHealth(namespace, name, statuses)

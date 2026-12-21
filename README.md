@@ -1,23 +1,29 @@
 # Volume Health Monitor
 
-The external health monitor controller is a [CSI](https://github.com/container-storage-interface/spec) sidecar that watches the volumes of a CSI driver, periodically checks their health through the driver's controller service, and records adverse conditions on the `PersistentVolumeClaim.Status.HealthStatus` field of the bound claims. It implements the controller side of [KEP-1432](https://github.com/kubernetes/enhancements/tree/master/keps/sig-storage/1432-volume-health-monitor).
+The external health monitor is a [CSI](https://github.com/container-storage-interface/spec) sidecar that periodically checks the health of a CSI driver's volumes through the driver's controller service and records it in the `status.healthStatus` field of the bound PersistentVolumeClaims. It implements the controller side of [KEP-1432](https://github.com/kubernetes/enhancements/tree/master/keps/sig-storage/1432-volume-health-monitor).
 
-## Overview
+## Requirements
 
-The sidecar is deployed together with the CSI controller driver, similar to how the external-provisioner sidecar is deployed.
+- Kubernetes 1.38 or later, with the `CSIVolumeHealth` feature gate enabled on kube-apiserver. The sidecar needs no feature gate of its own.
+- A CSI driver that advertises the `GET_VOLUME_HEALTH` controller capability and, optionally, `LIST_VOLUME_HEALTH`. The sidecar exits at startup otherwise.
 
-A CSI driver opts in by advertising controller service capabilities:
+## How it works
 
-- `GET_VOLUME_HEALTH`: the sidecar polls each bound volume individually with `ControllerGetVolumeHealth`.
-- `LIST_VOLUME_HEALTH`: the sidecar retrieves health for all volumes in one paginated `ControllerListVolumeHealth` pass per cycle. This mode is preferred when advertised. Per the CSI specification, a driver that advertises `LIST_VOLUME_HEALTH` must also advertise `GET_VOLUME_HEALTH`, because the sidecar uses the Get RPC to confirm the state of previously unhealthy volumes that are absent from a list response.
+The sidecar runs next to the CSI controller plugin, like the external-provisioner. If the driver advertises `LIST_VOLUME_HEALTH`, the sidecar calls `ControllerListVolumeHealth` once per cycle. Otherwise, it calls `ControllerGetVolumeHealth` for each bound volume.
 
-The sidecar exits at startup if the driver advertises neither capability, or advertises `LIST_VOLUME_HEALTH` without `GET_VOLUME_HEALTH`.
+The driver's report replaces the conditions on the PVC:
 
-Health conditions reported by the driver are written to `pvc.status.healthStatus.healthConditions` as `(status, reason, message)` entries, where `status` is one of `Inaccessible`, `DataLoss`, or `Degraded`. The driver's report is authoritative. Conditions the driver no longer reports are removed, an explicitly healthy report clears the field, and nothing is written when nothing has changed.
+| The driver reports | The PVC gets |
+| --- | --- |
+| `INACCESSIBLE`, `DATA_LOSS`, or `DEGRADED` | `Inaccessible`, `DataLoss`, or `Degraded`, with the driver's reason and message |
+| A type this sidecar does not know, such as one from a newer CSI spec | `Unknown`, with the driver's reason and message |
+| No conditions, or the volume is absent from the list | A single `Healthy` condition with reason `VolumeHealthy` |
 
-Health conditions of a type this sidecar does not recognize are never written to `pvc.status.healthStatus`, as the CSI spec requires. They are surfaced instead as a `Warning` event with reason `UnknownVolumeHealthCondition` on the PVC and counted in the `csi_volume_health_unknown_condition_total` metric.
+A PVC without the field has no health information yet. The PVC is only patched when the set of `(status, reason)` pairs changes, so an updated message alone is not written. A failed RPC changes nothing. Because paging can skip volumes, a volume that was unhealthy and is absent from the list is confirmed with `ControllerGetVolumeHealth` before it is marked healthy.
 
-The `CSIVolumeHealth` feature gate must be enabled on kube-apiserver for `pvc.status.healthStatus` to be persisted. The sidecar itself has no feature gate. Deploying it is how a cluster opts in on the controller side. When the gate is disabled, the API server silently drops the field. The sidecar detects this, logs it, counts it in the `csi_volume_health_status_writes_dropped_total` metric, and keeps retrying so reporting resumes as soon as the gate is enabled.
+Conditions are adjusted to the limits of the API server: duplicate `(status, reason)` pairs are dropped, at most 16 are kept, a reason that is invalid or longer than 256 bytes becomes `InvalidDriverReason`, and messages are cut to 1024 bytes.
+
+If the `CSIVolumeHealth` feature gate is disabled, the API server accepts the write but drops the field. The sidecar logs this, counts it in `csi_volume_health_status_writes_dropped_total`, and from then on retries writes to PVCs without the field only every 5 minutes, so reporting resumes on its own once the gate is enabled.
 
 ## Compatibility
 
@@ -25,7 +31,7 @@ This information reflects the head of this branch.
 
 | Compatible with CSI Version                                                                          | Container Image             |
 | ----------------------------------------------------------------------------------------------------- | ----------------------------|
-| [CSI Spec v1.13.0](https://github.com/container-storage-interface/spec/releases/tag/v1.13.0-rc1) | registry.k8s.io/sig-storage/csi-external-health-monitor-controller |
+| [CSI Spec v1.14.0](https://github.com/container-storage-interface/spec/releases/tag/v1.14.0) | registry.k8s.io/sig-storage/csi-external-health-monitor-controller |
 
 ## Usage
 
@@ -58,7 +64,7 @@ Check logs of external health monitor controller as follows:
 
 -  `kubectl logs <leader-of-external-health-monitor-controller-container-name> -c csi-external-health-monitor-controller`
 
-Check `pvc.status.healthStatus` for controller-reported abnormal volume health when the volume you are using is abnormal.
+The health of each volume then shows up in its PVC, for example with `kubectl get pvc <name> -o jsonpath='{.status.healthStatus}'`.
 
 ## Command line options
 

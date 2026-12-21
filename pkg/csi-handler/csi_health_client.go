@@ -20,8 +20,10 @@ import (
 	"context"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	v1 "k8s.io/api/core/v1"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 
 	"google.golang.org/grpc"
 
@@ -43,17 +45,24 @@ func NewCSIHealthClient(conn *grpc.ClientConn, timeout time.Duration) CSIHealthC
 	}
 }
 
-type VolumeHealthResult struct {
-	Conditions []v1.VolumeHealthCondition
-	Unknown    []UnknownCondition
-}
+// Limits enforced by the API server on pvc.status.healthStatus.healthConditions.
+const (
+	maxHealthConditions = 16
+	maxReasonLen        = 256
+	maxMessageLen       = 1024
+)
 
-// UnknownCondition is kept as raw strings because it deliberately never
-// becomes a v1.VolumeHealthCondition.
-type UnknownCondition struct {
-	Status  string
-	Reason  string
-	Message string
+// invalidReason replaces a driver reason the API server would reject, since
+// one rejected reason fails the whole status patch. The kubelet uses the same
+// value for node-reported health.
+const invalidReason = "InvalidDriverReason"
+
+type VolumeHealthResult struct {
+	// Conditions are the adverse conditions the driver reported, ready to be
+	// written to the PVC. Empty means the driver reported none.
+	Conditions []v1.VolumeHealthCondition
+	// UnknownStatuses are the raw CSI values of entries mapped to Unknown.
+	UnknownStatuses []string
 }
 
 // A volume absent from the returned map was not reported in this list cycle (distinct from
@@ -103,45 +112,78 @@ func (client *csiHealthClient) ControllerGetVolumeHealth(ctx context.Context, vo
 		return nil, err
 	}
 
-	return volumeHealthToResult(res.GetVolumeHealth()), nil
+	// volume_health is REQUIRED, so a missing one is a driver error, not a recovery.
+	vh := res.GetVolumeHealth()
+	if vh == nil {
+		return nil, fmt.Errorf("ControllerGetVolumeHealth returned no volume health for volume %q", volumeID)
+	}
+	if vh.GetVolumeId() != volumeID {
+		return nil, fmt.Errorf("ControllerGetVolumeHealth returned health for volume %q, requested %q", vh.GetVolumeId(), volumeID)
+	}
+	return volumeHealthToResult(vh), nil
 }
 
+// Entries are made acceptable to the API server: duplicates after mapping are
+// dropped and only the first maxHealthConditions are kept.
 func volumeHealthToResult(vh *csi.VolumeHealth) *VolumeHealthResult {
-	result := &VolumeHealthResult{}
-	if vh == nil {
-		return result
+	type conditionKey struct {
+		status v1.VolumeHealthStatusType
+		reason string
 	}
+	result := &VolumeHealthResult{}
+	seen := map[conditionKey]bool{}
 	for _, entry := range vh.GetHealthStatuses() {
 		if entry == nil {
 			continue
 		}
-		status, ok := mapVolumeHealthErrorType(entry.GetStatus())
-		if !ok {
-			result.Unknown = append(result.Unknown, UnknownCondition{
-				Status:  entry.GetStatus().String(),
-				Reason:  entry.GetReason(),
-				Message: entry.GetMessage(),
-			})
+		status := mapVolumeHealthErrorType(entry.GetStatus())
+		if status == v1.VolumeHealthUnknown {
+			result.UnknownStatuses = append(result.UnknownStatuses, entry.GetStatus().String())
+		}
+		key := conditionKey{status: status, reason: sanitizeReason(entry.GetReason())}
+		if seen[key] || len(result.Conditions) == maxHealthConditions {
 			continue
 		}
+		seen[key] = true
 		result.Conditions = append(result.Conditions, v1.VolumeHealthCondition{
-			Status:  status,
-			Reason:  entry.GetReason(),
-			Message: entry.GetMessage(),
+			Status:  key.status,
+			Reason:  key.reason,
+			Message: truncateMessage(entry.GetMessage()),
 		})
 	}
 	return result
 }
 
-func mapVolumeHealthErrorType(t csi.VolumeHealthErrorType) (v1.VolumeHealthStatusType, bool) {
+// The CSI spec allows new error types; they are surfaced as Unknown so they are
+// visible without anything acting on them.
+func mapVolumeHealthErrorType(t csi.VolumeHealthErrorType) v1.VolumeHealthStatusType {
 	switch t {
 	case csi.VolumeHealthErrorType_INACCESSIBLE:
-		return v1.VolumeHealthInaccessible, true
+		return v1.VolumeHealthInaccessible
 	case csi.VolumeHealthErrorType_DATA_LOSS:
-		return v1.VolumeHealthDataLoss, true
+		return v1.VolumeHealthDataLoss
 	case csi.VolumeHealthErrorType_DEGRADED:
-		return v1.VolumeHealthDegraded, true
+		return v1.VolumeHealthDegraded
 	default:
-		return "", false
+		return v1.VolumeHealthUnknown
 	}
+}
+
+func sanitizeReason(reason string) string {
+	if len(reason) > maxReasonLen || len(metav1validation.IsValidConditionReason(reason)) > 0 {
+		return invalidReason
+	}
+	return reason
+}
+
+// Cuts at a rune boundary so the result stays valid UTF-8.
+func truncateMessage(message string) string {
+	if len(message) <= maxMessageLen {
+		return message
+	}
+	n := maxMessageLen
+	for n > 0 && !utf8.RuneStart(message[n]) {
+		n--
+	}
+	return message[:n]
 }
