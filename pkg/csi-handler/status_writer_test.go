@@ -25,6 +25,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
@@ -54,11 +55,11 @@ func TestPatchPVCHealthStatusRetriesWithLatestResourceVersion(t *testing.T) {
 
 	var patchResourceVersions []string
 	var patchUIDs []types.UID
-	status := buildHealthStatus([]v1.VolumeHealthCondition{{
+	conditions := []v1.VolumeHealthCondition{{
 		Status:  v1.VolumeHealthDegraded,
 		Reason:  "SlowIO",
 		Message: "slow",
-	}})
+	}}
 	client.PrependReactor("patch", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		patchAction := action.(k8stesting.PatchAction)
 		var patch struct {
@@ -81,11 +82,11 @@ func TestPatchPVCHealthStatusRetriesWithLatestResourceVersion(t *testing.T) {
 
 		updated := current.DeepCopy()
 		updated.ResourceVersion = "3"
-		updated.Status.HealthStatus = status
+		updated.Status.HealthStatus = &v1.VolumeHealthStatus{HealthConditions: conditions}
 		return true, updated, nil
 	})
 
-	persisted, err := checker.patchPVCHealthStatus(context.Background(), pvc, status)
+	persisted, err := checker.patchPVCHealthStatus(context.Background(), pvc, conditions)
 
 	assert.NoError(err)
 	assert.True(persisted)
@@ -121,11 +122,11 @@ func TestPatchPVCHealthStatusDoesNotRetryOntoRecreatedPVC(t *testing.T) {
 		return true, nil, apierrors.NewConflict(v1.Resource("persistentvolumeclaims"), pvc.Name, errors.New("test conflict"))
 	})
 
-	status := buildHealthStatus([]v1.VolumeHealthCondition{{
+	conditions := []v1.VolumeHealthCondition{{
 		Status: v1.VolumeHealthDegraded,
 		Reason: "SlowIO",
-	}})
-	persisted, err := checker.patchPVCHealthStatus(context.Background(), pvc, status)
+	}}
+	persisted, err := checker.patchPVCHealthStatus(context.Background(), pvc, conditions)
 
 	assert.False(persisted)
 	assert.ErrorContains(err, "changed UID")
@@ -137,26 +138,110 @@ func TestPatchPVCHealthStatusSkipsPatchWhenLiveStatusMatches(t *testing.T) {
 	assert := assert.New(t)
 	pvc := mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound)
 	pvc.ResourceVersion = "1"
-	status := buildHealthStatus([]v1.VolumeHealthCondition{{
+	conditions := []v1.VolumeHealthCondition{{
 		Status: v1.VolumeHealthDegraded,
 		Reason: "SlowIO",
-	}})
+	}}
 
 	current := pvc.DeepCopy()
 	current.ResourceVersion = "2"
-	current.Status.HealthStatus = status
+	current.Status.HealthStatus = &v1.VolumeHealthStatus{HealthConditions: conditions}
 	client := fake.NewSimpleClientset(current)
 	checker := &PVHealthConditionChecker{
 		k8sClient: client,
 		timeout:   time.Second,
 	}
 
-	persisted, err := checker.patchPVCHealthStatus(context.Background(), pvc, status)
+	persisted, err := checker.patchPVCHealthStatus(context.Background(), pvc, conditions)
 
 	assert.NoError(err)
 	assert.True(persisted)
 	for _, action := range client.Actions() {
 		_, isPatch := action.(k8stesting.PatchAction)
 		assert.False(isPatch, "matching live status must not be patched again")
+	}
+}
+
+func TestPatchPVCHealthStatusLastTransitionTime(t *testing.T) {
+	stored := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	slowIO := v1.VolumeHealthCondition{Status: v1.VolumeHealthDegraded, Reason: "SlowIO", Message: "slow"}
+
+	tests := []struct {
+		name    string
+		desired []v1.VolumeHealthCondition
+	}{
+		{
+			name:    "new reason moves the transition time",
+			desired: []v1.VolumeHealthCondition{{Status: v1.VolumeHealthDegraded, Reason: "MultipathLoss"}},
+		},
+		{
+			name:    "new status moves the transition time",
+			desired: []v1.VolumeHealthCondition{{Status: v1.VolumeHealthInaccessible, Reason: "SlowIO", Message: "slow"}},
+		},
+		{
+			name:    "added condition moves the transition time",
+			desired: []v1.VolumeHealthCondition{slowIO, {Status: v1.VolumeHealthInaccessible, Reason: "VolumeNotFound"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pvc := mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound)
+			pvc.Status.HealthStatus = &v1.VolumeHealthStatus{
+				HealthConditions:   []v1.VolumeHealthCondition{slowIO},
+				LastTransitionTime: stored,
+			}
+			client := fake.NewSimpleClientset(pvc)
+			checker := &PVHealthConditionChecker{k8sClient: client, timeout: time.Second}
+
+			if _, err := checker.patchPVCHealthStatus(context.Background(), pvc, tt.desired); err != nil {
+				t.Fatal(err)
+			}
+			updated, err := client.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := updated.Status.HealthStatus
+			assert.Equal(t, normalizeConditions(tt.desired), got.HealthConditions)
+			assert.False(t, got.LastTransitionTime.Equal(&stored), "transition time must move")
+		})
+	}
+}
+
+func TestPatchPVCHealthStatusWhileFieldIsDropped(t *testing.T) {
+	stored := []v1.VolumeHealthCondition{{Status: v1.VolumeHealthDegraded, Reason: "SlowIO"}}
+
+	tests := []struct {
+		name          string
+		stored        []v1.VolumeHealthCondition
+		wantPersisted bool
+	}{
+		{
+			name: "a write that would add the field is held back",
+		},
+		{
+			// The API server keeps the field on a PVC that already has it.
+			name:          "a PVC that has the field is still written",
+			stored:        stored,
+			wantPersisted: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pvc := mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound)
+			if tt.stored != nil {
+				pvc.Status.HealthStatus = &v1.VolumeHealthStatus{HealthConditions: tt.stored}
+			}
+			client := fake.NewSimpleClientset(pvc)
+			checker := &PVHealthConditionChecker{k8sClient: client, timeout: time.Second}
+			droppedAt := time.Now()
+			checker.healthFeature.droppedAt.Store(&droppedAt)
+
+			persisted, err := checker.patchPVCHealthStatus(context.Background(), pvc, healthyConditions())
+
+			assert.NoError(t, err)
+			assert.Equal(t, tt.wantPersisted, persisted)
+			assert.Equal(t, tt.wantPersisted, len(client.Actions()) > 0, "API calls sent?")
+			assert.Same(t, &droppedAt, checker.healthFeature.droppedAt.Load(), "neither write tells whether the field is still dropped")
+		})
 	}
 }

@@ -2,16 +2,16 @@ package pv_monitor_controller
 
 import (
 	"context"
-	"strings"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2/ktesting"
 	_ "k8s.io/klog/v2/ktesting/init"
 
@@ -28,10 +28,12 @@ type fakeNativeObjects struct {
 type testCase struct {
 	fakeNativeObjects       *fakeNativeObjects
 	supportListVolumeHealth bool
-	wantAbnormalPatch       bool
+	wantStatus              v1.VolumeHealthStatusType
 }
 
-func waitForHealthStatusPatch(client *fake.Clientset, timeout time.Duration) (seen bool, abnormal bool) {
+// waitForHealthStatusPatch returns the conditions of the first PVC status patch.
+func waitForHealthStatusPatch(t *testing.T, client *fake.Clientset, timeout time.Duration) []v1.VolumeHealthCondition {
+	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		for _, action := range client.Actions() {
@@ -42,15 +44,18 @@ func waitForHealthStatusPatch(client *fake.Clientset, timeout time.Duration) (se
 			if patchAction.GetResource().Resource != "persistentvolumeclaims" || patchAction.GetSubresource() != "status" {
 				continue
 			}
-			seen = true
-			if strings.Contains(string(patchAction.GetPatch()), "\"healthConditions\"") {
-				abnormal = true
+			var patch v1.PersistentVolumeClaim
+			if err := json.Unmarshal(patchAction.GetPatch(), &patch); err != nil {
+				t.Fatalf("decode patch: %v", err)
 			}
-			return seen, abnormal
+			if patch.Status.HealthStatus == nil {
+				return nil
+			}
+			return patch.Status.HealthStatus.HealthConditions
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	return seen, abnormal
+	return nil
 }
 
 func runTest(t *testing.T, tc *testCase) {
@@ -83,7 +88,7 @@ func runTest(t *testing.T, tc *testCase) {
 
 	_, ctx := ktesting.NewTestContext(t)
 	programFakeControllerServer(drv.Controller, tc.supportListVolumeHealth, volumes)
-	pvMonitorController := NewPVMonitorController(client, csiConn, informers, metrics.New(), record.NewFakeRecorder(100), option)
+	pvMonitorController := NewPVMonitorController(client, csiConn, informers, metrics.New(), option)
 	assert.NotNil(pvMonitorController)
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -92,12 +97,9 @@ func runTest(t *testing.T, tc *testCase) {
 	var wg sync.WaitGroup
 	go pvMonitorController.Run(ctx, 1, &wg)
 
-	seen, abnormal := waitForHealthStatusPatch(client, 5*time.Second)
-	if tc.wantAbnormalPatch {
-		assert.True(seen, "expected a healthStatus patch")
-		assert.True(abnormal, "expected the patch to carry abnormal conditions")
-	} else {
-		assert.False(seen, "expected no healthStatus patch for a healthy volume")
+	conditions := waitForHealthStatusPatch(t, client, 5*time.Second)
+	if assert.Len(conditions, 1, "expected a healthStatus patch with one condition") {
+		assert.Equal(tc.wantStatus, conditions[0].Status)
 	}
 
 	if tc.supportListVolumeHealth {

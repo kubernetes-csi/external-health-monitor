@@ -1,7 +1,7 @@
 package csi_handler
 
 import (
-	"strings"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -11,7 +11,6 @@ import (
 	informerV1 "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	"k8s.io/client-go/tools/record"
 	k8smetrics "k8s.io/component-base/metrics"
 	"k8s.io/klog/v2/ktesting"
 	_ "k8s.io/klog/v2/ktesting/init"
@@ -30,13 +29,11 @@ type MockPVHealthConditionChecker struct {
 	pvInformer               informerV1.PersistentVolumeInformer
 	fakeClient               *fake.Clientset
 	csiControllerServer      *mock.FakeControllerServer
-	eventRecorder            *record.FakeRecorder
 }
 
 func createMockPVHealthConditionChecker(t *testing.T) *MockPVHealthConditionChecker {
 	k8sClient, informer := mock.FakeK8s()
 	drv, csiConn := mock.StartFakeDriver(t)
-	recorder := record.NewFakeRecorder(100)
 
 	handler := NewCSIHealthClient(csiConn, 15*time.Second)
 	return &MockPVHealthConditionChecker{
@@ -47,26 +44,12 @@ func createMockPVHealthConditionChecker(t *testing.T) *MockPVHealthConditionChec
 			pvcLister:       informer.Core().V1().PersistentVolumeClaims().Lister(),
 			pvLister:        informer.Core().V1().PersistentVolumes().Lister(),
 			csiHealthClient: handler,
-			eventRecorder:   recorder,
 			volumes:         map[string]volumeState{},
 		},
 		pvcInformer:         informer.Core().V1().PersistentVolumeClaims(),
 		pvInformer:          informer.Core().V1().PersistentVolumes(),
 		fakeClient:          k8sClient.(*fake.Clientset),
 		csiControllerServer: drv.Controller,
-		eventRecorder:       recorder,
-	}
-}
-
-func drainEvents(rec *record.FakeRecorder) []string {
-	var events []string
-	for {
-		select {
-		case e := <-rec.Events:
-			events = append(events, e)
-		default:
-			return events
-		}
 	}
 }
 
@@ -81,7 +64,11 @@ func (m *MockPVHealthConditionChecker) seedPVC(t *testing.T, pvc *v1.PersistentV
 	}
 }
 
-func healthStatusPatched(actions []k8stesting.Action) (patched bool, abnormal bool) {
+// healthStatusPatches decodes the healthStatus of every PVC status patch, in
+// order. A clearing patch decodes to nil.
+func healthStatusPatches(t *testing.T, actions []k8stesting.Action) []*v1.VolumeHealthStatus {
+	t.Helper()
+	var patches []*v1.VolumeHealthStatus
 	for _, action := range actions {
 		patchAction, ok := action.(k8stesting.PatchAction)
 		if !ok {
@@ -93,17 +80,41 @@ func healthStatusPatched(actions []k8stesting.Action) (patched bool, abnormal bo
 		if patchAction.GetSubresource() != "status" {
 			continue
 		}
-		patched = true
-		body := string(patchAction.GetPatch())
-		if strings.Contains(body, "\"healthConditions\"") {
+		var patch v1.PersistentVolumeClaim
+		if err := json.Unmarshal(patchAction.GetPatch(), &patch); err != nil {
+			t.Fatalf("decode patch: %v", err)
+		}
+		patches = append(patches, patch.Status.HealthStatus)
+	}
+	return patches
+}
+
+// abnormal reports whether any patch carried adverse conditions.
+func healthStatusPatched(t *testing.T, actions []k8stesting.Action) (patched bool, abnormal bool) {
+	t.Helper()
+	patches := healthStatusPatches(t, actions)
+	for _, p := range patches {
+		if p != nil && hasAdverseConditions(p.HealthConditions) {
 			abnormal = true
 		}
 	}
-	return patched, abnormal
+	return len(patches) > 0, abnormal
+}
+
+func assertPatchedHealthy(t *testing.T, actions []k8stesting.Action) {
+	t.Helper()
+	patches := healthStatusPatches(t, actions)
+	if assert.NotEmpty(t, patches, "expected a healthStatus patch") && assert.NotNil(t, patches[len(patches)-1]) {
+		assert.Equal(t, healthyConditions(), patches[len(patches)-1].HealthConditions)
+	}
 }
 
 func setPVCHealthStatus(pvc *v1.PersistentVolumeClaim, health *csi.VolumeHealth) {
-	pvc.Status.HealthStatus = buildHealthStatus(volumeHealthToResult(health).Conditions)
+	conditions := volumeHealthToResult(health).Conditions
+	if len(conditions) == 0 {
+		conditions = healthyConditions()
+	}
+	pvc.Status.HealthStatus = &v1.VolumeHealthStatus{HealthConditions: conditions, LastTransitionTime: metav1.Now()}
 }
 
 // trackedUnhealthy reports whether the checker currently remembers the PVC's
@@ -116,6 +127,9 @@ func trackedUnhealthy(checker *PVHealthConditionChecker, namespace, name string)
 
 func TestPVHealthConditionChecker_CheckControllerListVolumeHealth(t *testing.T) {
 	assert := assert.New(t)
+	healthyPVC := mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound)
+	setPVCHealthStatus(healthyPVC, mock.HealthyVolumeHealth("2"))
+
 	tests := []struct {
 		name         string
 		pvc          *v1.PersistentVolumeClaim
@@ -136,11 +150,28 @@ func TestPVHealthConditionChecker_CheckControllerListVolumeHealth(t *testing.T) 
 			wantAbnormal: true,
 		},
 		{
-			name:      "Healthy volume not previously unhealthy: no patch (no-op suppression)",
+			name:      "Volume reported without conditions is marked healthy",
 			pvc:       mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound),
 			pv:        mock.CreatePV(2, "pvc", "pv", mock.DefaultNS, "2", "uid", &mock.BlockVolumeMode, v1.VolumeBound),
 			volumeId:  "2",
 			health:    mock.HealthyVolumeHealth("2"),
+			wantPatch: true,
+		},
+		{
+			name:      "Volume absent from the list is marked healthy",
+			pvc:       mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound),
+			pv:        mock.CreatePV(2, "pvc", "pv", mock.DefaultNS, "2", "uid", &mock.BlockVolumeMode, v1.VolumeBound),
+			volumeId:  "2",
+			health:    mock.AbnormalVolumeHealth("other"),
+			wantPatch: true,
+		},
+		{
+			// For example after a sidecar restart.
+			name:      "Volume already marked healthy and absent from the list is left alone",
+			pvc:       healthyPVC,
+			pv:        mock.CreatePV(2, "pvc", "pv", mock.DefaultNS, "2", "uid", &mock.BlockVolumeMode, v1.VolumeBound),
+			volumeId:  "2",
+			health:    mock.AbnormalVolumeHealth("other"),
 			wantPatch: false,
 		},
 		{
@@ -183,12 +214,15 @@ func TestPVHealthConditionChecker_CheckControllerListVolumeHealth(t *testing.T) 
 			listReqs := checker.csiControllerServer.ListVolumeHealthRequests()
 			assert.Len(listReqs, 1, "exactly one list RPC per cycle")
 			assert.Equal("", listReqs[0].GetStartingToken())
-			assert.Empty(checker.csiControllerServer.GetVolumeHealthRequests(), "no Get expected when the volume is present in the list")
+			assert.Empty(checker.csiControllerServer.GetVolumeHealthRequests(), "no Get expected for a volume that was not unhealthy")
 
-			patched, abnormal := healthStatusPatched(checker.fakeClient.Actions())
+			patched, abnormal := healthStatusPatched(t, checker.fakeClient.Actions())
 			assert.Equal(tt.wantPatch, patched, "patch issued?")
 			if tt.wantPatch {
 				assert.Equal(tt.wantAbnormal, abnormal, "patch marks abnormal?")
+				if !tt.wantAbnormal {
+					assertPatchedHealthy(t, checker.fakeClient.Actions())
+				}
 			}
 		})
 	}
@@ -197,6 +231,11 @@ func TestPVHealthConditionChecker_CheckControllerListVolumeHealth(t *testing.T) 
 func Test_ListRecoveryUsesGetForMissingUnhealthyVolume(t *testing.T) {
 	assert := assert.New(t)
 	checker := createMockPVHealthConditionChecker(t)
+
+	m := healthmetrics.New()
+	reg := k8smetrics.NewKubeRegistry()
+	m.Register(reg)
+	checker.pvHealthConditionChecker.metrics = m
 
 	pv := mock.CreatePV(2, "pvc", "pv", mock.DefaultNS, "1", "uid", &mock.BlockVolumeMode, v1.VolumeBound)
 	pvc := mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound)
@@ -212,7 +251,7 @@ func Test_ListRecoveryUsesGetForMissingUnhealthyVolume(t *testing.T) {
 	assert.True(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"))
 	assert.Empty(checker.csiControllerServer.GetVolumeHealthRequests(), "no Get confirm needed while the volume is present in the list")
 
-	// Cycle 2: absent from list, but a single Get confirms healthy -> cleared immediately.
+	// Cycle 2: absent from list, but a single Get confirms healthy -> marked healthy immediately.
 	checker.fakeClient.ClearActions()
 	emptyList := &csi.ControllerListVolumeHealthResponse{Entries: []*csi.VolumeHealth{}}
 	checker.csiControllerServer.SetListVolumeHealth(emptyList, nil)
@@ -225,10 +264,15 @@ func Test_ListRecoveryUsesGetForMissingUnhealthyVolume(t *testing.T) {
 	assert.Len(getReqs, 1, "exactly one Get confirmation for the absent volume")
 	assert.Equal("1", getReqs[0].GetVolumeId())
 
-	patched, abnormal := healthStatusPatched(checker.fakeClient.Actions())
-	assert.True(patched, "should clear after a single Get confirmation")
-	assert.False(abnormal, "clearing patch must not carry conditions")
+	assertPatchedHealthy(t, checker.fakeClient.Actions())
 	assert.False(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"), "no longer tracked unhealthy after Get confirm")
+	assert.Equal(0, gaugeSeriesCount(t, reg), "a healthy volume has no gauge series")
+
+	// Cycle 3: still absent. A healthy volume needs neither a Get nor a patch.
+	checker.fakeClient.ClearActions()
+	assert.Nil(checker.pvHealthConditionChecker.CheckControllerListVolumeHealth(ctx))
+	assert.Len(checker.csiControllerServer.GetVolumeHealthRequests(), 1, "no Get for a volume already marked healthy")
+	assert.Empty(checker.fakeClient.Actions(), "a volume already marked healthy must not reach the API server")
 }
 
 func Test_ListAbsentVolumeWithStalePVCHealthStatusUsesGetAfterRestart(t *testing.T) {
@@ -254,9 +298,7 @@ func Test_ListAbsentVolumeWithStalePVCHealthStatusUsesGetAfterRestart(t *testing
 	assert.Len(getReqs, 1, "stale PVC status must trigger exactly one Get confirmation")
 	assert.Equal("1", getReqs[0].GetVolumeId())
 
-	patched, abnormal := healthStatusPatched(checker.fakeClient.Actions())
-	assert.True(patched, "stale healthStatus from before restart must be cleared")
-	assert.False(abnormal, "clearing patch must not carry conditions")
+	assertPatchedHealthy(t, checker.fakeClient.Actions())
 	assert.False(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"), "healthy Get result must not leave volume tracked unhealthy")
 }
 
@@ -286,7 +328,7 @@ func Test_FailedRPCIsNotRecovery(t *testing.T) {
 
 	assert.Len(checker.csiControllerServer.GetVolumeHealthRequests(), 2, "one Get per cycle")
 
-	patched, _ := healthStatusPatched(checker.fakeClient.Actions())
+	patched, _ := healthStatusPatched(t, checker.fakeClient.Actions())
 	assert.False(patched, "failed RPC must not issue a recovery patch")
 	assert.True(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"), "failed RPC must not clear unhealthy state")
 }
@@ -320,13 +362,13 @@ func Test_ConditionTransition(t *testing.T) {
 	checker.csiControllerServer.SetGetVolumeHealth("1", condB, nil)
 	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
 
-	patched, abnormal := healthStatusPatched(checker.fakeClient.Actions())
+	patched, abnormal := healthStatusPatched(t, checker.fakeClient.Actions())
 	assert.True(patched, "a condition transition A->B must issue a patch")
 	assert.True(abnormal, "the transition patch must carry the new condition")
 	assert.True(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"), "still unhealthy after transition")
 }
 
-func Test_GetClearsStalePVCHealthStatusAfterRestart(t *testing.T) {
+func Test_GetMarksStalePVCHealthyAfterRestart(t *testing.T) {
 	assert := assert.New(t)
 	checker := createMockPVHealthConditionChecker(t)
 
@@ -346,9 +388,7 @@ func Test_GetClearsStalePVCHealthStatusAfterRestart(t *testing.T) {
 	assert.Len(getReqs, 1)
 	assert.Equal("1", getReqs[0].GetVolumeId())
 
-	patched, abnormal := healthStatusPatched(checker.fakeClient.Actions())
-	assert.True(patched, "stale healthStatus from before restart must be cleared")
-	assert.False(abnormal, "clearing patch must not carry conditions")
+	assertPatchedHealthy(t, checker.fakeClient.Actions())
 	assert.False(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"), "healthy Get result must not leave volume tracked unhealthy")
 }
 
@@ -410,13 +450,13 @@ func TestPVHealthConditionChecker_CheckControllerVolumeHealth(t *testing.T) {
 			wantAbnormal: true,
 		},
 		{
-			name:      "Healthy volume: empty report, no patch",
+			name:      "Volume reported without conditions is marked healthy",
 			pvc:       mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound),
 			pv:        mock.CreatePV(2, "pvc", "pv", mock.DefaultNS, "2", "uid", &mock.BlockVolumeMode, v1.VolumeBound),
 			volumeId:  "2",
 			health:    mock.HealthyVolumeHealth("2"),
 			expectRPC: true,
-			wantPatch: false,
+			wantPatch: true,
 		},
 		{
 			name:      "PV without CSI driver: error, no RPC",
@@ -477,16 +517,68 @@ func TestPVHealthConditionChecker_CheckControllerVolumeHealth(t *testing.T) {
 				assert.Empty(getReqs, "no RPC expected")
 			}
 
-			patched, abnormal := healthStatusPatched(checker.fakeClient.Actions())
+			patched, abnormal := healthStatusPatched(t, checker.fakeClient.Actions())
 			assert.Equal(tt.wantPatch, patched, "patch issued?")
 			if tt.wantPatch {
 				assert.Equal(tt.wantAbnormal, abnormal, "patch marks abnormal?")
+				if !tt.wantAbnormal {
+					assertPatchedHealthy(t, checker.fakeClient.Actions())
+				}
 			}
 		})
 	}
 }
 
-func Test_DroppedHealthStatusWritesRetryAndRecoverImmediately(t *testing.T) {
+// With no adverse conditions, the steady-state write rate is zero.
+func Test_HealthyVolumeIsPatchedOnce(t *testing.T) {
+	assert := assert.New(t)
+	checker := createMockPVHealthConditionChecker(t)
+
+	pv := mock.CreatePV(2, "pvc", "pv", mock.DefaultNS, "1", "uid", &mock.BlockVolumeMode, v1.VolumeBound)
+	pvc := mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound)
+	assert.Nil(checker.pvInformer.Informer().GetStore().Add(pv))
+	checker.seedPVC(t, pvc)
+
+	_, ctx := ktesting.NewTestContext(t)
+	healthy := &csi.ControllerGetVolumeHealthResponse{VolumeHealth: mock.HealthyVolumeHealth("1")}
+	checker.csiControllerServer.SetGetVolumeHealth("1", healthy, nil)
+
+	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
+	assertPatchedHealthy(t, checker.fakeClient.Actions())
+
+	checker.fakeClient.ClearActions()
+	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
+	assert.Empty(checker.fakeClient.Actions(), "an unchanged healthy report must not reach the API server")
+}
+
+func Test_MessageOnlyChangeIsNotPatched(t *testing.T) {
+	assert := assert.New(t)
+	checker := createMockPVHealthConditionChecker(t)
+	pv := mock.CreatePV(2, "pvc", "pv", mock.DefaultNS, "1", "uid", &mock.BlockVolumeMode, v1.VolumeBound)
+	pvc := mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound)
+	assert.Nil(checker.pvInformer.Informer().GetStore().Add(pv))
+	checker.seedPVC(t, pvc)
+
+	_, ctx := ktesting.NewTestContext(t)
+	report := func(message string) {
+		checker.csiControllerServer.SetGetVolumeHealth("1", &csi.ControllerGetVolumeHealthResponse{VolumeHealth: &csi.VolumeHealth{
+			VolumeId: "1",
+			HealthStatuses: []*csi.VolumeHealth_VolumeHealthEntry{
+				{Status: csi.VolumeHealthErrorType_DEGRADED, Reason: "SlowIO", Message: message},
+			},
+		}}, nil)
+		assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
+	}
+
+	report("latency 100ms")
+	assert.Len(healthStatusPatches(t, checker.fakeClient.Actions()), 1)
+
+	checker.fakeClient.ClearActions()
+	report("latency 200ms")
+	assert.Empty(checker.fakeClient.Actions(), "a message-only change must not reach the API server")
+}
+
+func Test_DroppedHealthStatusWritesRetrySlowly(t *testing.T) {
 	assert := assert.New(t)
 	checker := createMockPVHealthConditionChecker(t)
 
@@ -517,30 +609,45 @@ func Test_DroppedHealthStatusWritesRetryAndRecoverImmediately(t *testing.T) {
 	// Cycle 1: the write is attempted and comes back without the field.
 	// It must not be recorded as applied.
 	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
-	patched, _ := healthStatusPatched(checker.fakeClient.Actions())
+	patched, _ := healthStatusPatched(t, checker.fakeClient.Actions())
 	assert.True(patched, "first cycle must attempt the write")
 	assert.False(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"), "a dropped write must not be recorded as applied")
-	assert.True(checker.pvHealthConditionChecker.fieldDropped.Load(), "dropped state must be tracked for logging")
+	assert.NotNil(checker.pvHealthConditionChecker.healthFeature.droppedAt.Load(), "the drop must be tracked")
 	assert.Equal(1, gaugeSeriesCount(t, reg), "the gauge must reflect the driver's report even while writes are dropped")
 
-	// Cycle 2: still dropped. The write is simply retried at normal cadence.
+	// Cycle 2: still dropped. The write is held back without any API call.
 	checker.fakeClient.ClearActions()
 	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
-	patched, _ = healthStatusPatched(checker.fakeClient.Actions())
-	assert.True(patched, "dropped writes keep being retried")
+	assert.Empty(checker.fakeClient.Actions(), "writes must be held back while the field is dropped")
 	assert.False(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"), "still not recorded while dropped")
 	assert.Len(checker.csiControllerServer.GetVolumeHealthRequests(), 2, "probing continues throughout")
 
-	// Cycle 3: the gate is enabled. The very next write persists and is
-	// recorded; recovery is immediate.
-	dropField = false
+	// Cycle 3: the retry interval has passed, the write goes out and is
+	// dropped again, which restarts the interval.
+	expireRetryInterval := func() {
+		droppedAt := time.Now().Add(-droppedFieldRetryInterval)
+		checker.pvHealthConditionChecker.healthFeature.droppedAt.Store(&droppedAt)
+	}
+	expireRetryInterval()
 	checker.fakeClient.ClearActions()
 	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
-	patched, abnormalPatch := healthStatusPatched(checker.fakeClient.Actions())
-	assert.True(patched, "write must go out as soon as the gate is enabled")
+	patched, _ = healthStatusPatched(t, checker.fakeClient.Actions())
+	assert.True(patched, "the write must be retried once the interval has passed")
+	checker.fakeClient.ClearActions()
+	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
+	assert.Empty(checker.fakeClient.Actions(), "a repeated drop must hold writes back again")
+
+	// Cycle 4: the gate is enabled and the retry interval has passed. The
+	// write persists and is recorded.
+	dropField = false
+	expireRetryInterval()
+	checker.fakeClient.ClearActions()
+	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
+	patched, abnormalPatch := healthStatusPatched(t, checker.fakeClient.Actions())
+	assert.True(patched, "the write must be retried once the interval has passed")
 	assert.True(abnormalPatch, "the write must carry the conditions")
 	assert.True(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"), "persisted write must be recorded")
-	assert.False(checker.pvHealthConditionChecker.fieldDropped.Load(), "recovery must clear the dropped state")
+	assert.Nil(checker.pvHealthConditionChecker.healthFeature.droppedAt.Load(), "recovery must clear the dropped state")
 }
 
 func Test_ForgetPVCDropsCheckerState(t *testing.T) {
@@ -586,7 +693,7 @@ func gaugeSeriesCount(t *testing.T, reg k8smetrics.KubeRegistry) int {
 	return 0
 }
 
-func Test_UnknownConditionsSurfacedAsEventNotStatus(t *testing.T) {
+func Test_UnknownConditionsSurfacedAsUnknownStatus(t *testing.T) {
 	assert := assert.New(t)
 	checker := createMockPVHealthConditionChecker(t)
 
@@ -601,60 +708,26 @@ func Test_UnknownConditionsSurfacedAsEventNotStatus(t *testing.T) {
 	checker.seedPVC(t, pvc)
 
 	_, ctx := ktesting.NewTestContext(t)
-
-	// Cycle 1: one recognized and one unrecognized entry.
-	mixed := &csi.ControllerGetVolumeHealthResponse{
-		VolumeHealth: &csi.VolumeHealth{
-			VolumeId: "1",
-			HealthStatuses: []*csi.VolumeHealth_VolumeHealthEntry{
-				{Status: csi.VolumeHealthErrorType_DEGRADED, Reason: "SlowIO", Message: "slow"},
-				{Status: csi.VolumeHealthErrorType(99), Reason: "FromTheFuture", Message: "flux capacitor"},
-			},
-		},
-	}
-	checker.csiControllerServer.SetGetVolumeHealth("1", mixed, nil)
-	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
-
-	// The status patch carries only the recognized condition.
-	patched, abnormal := healthStatusPatched(checker.fakeClient.Actions())
-	assert.True(patched, "recognized condition must still be patched")
-	assert.True(abnormal)
-	for _, action := range checker.fakeClient.Actions() {
-		if patchAction, ok := action.(k8stesting.PatchAction); ok {
-			assert.NotContains(string(patchAction.GetPatch()), "FromTheFuture", "unknown entries must never reach the status field")
-		}
-	}
-
-	events := drainEvents(checker.eventRecorder)
-	if assert.Len(events, 1, "one warning event per cycle with unknown entries") {
-		assert.Contains(events[0], v1.EventTypeWarning)
-		assert.Contains(events[0], "UnknownVolumeHealthCondition")
-		assert.Contains(events[0], "99 (reason: FromTheFuture): flux capacitor")
-	}
-
-	// Cycle 2: only the unknown entry remains. The recognized condition
-	// clears (unknown entries never block recovery), the event repeats.
-	checker.fakeClient.ClearActions()
 	unknownOnly := &csi.ControllerGetVolumeHealthResponse{
 		VolumeHealth: &csi.VolumeHealth{
 			VolumeId: "1",
 			HealthStatuses: []*csi.VolumeHealth_VolumeHealthEntry{
-				{Status: csi.VolumeHealthErrorType(99), Reason: "FromTheFuture", Message: "flux capacitor"},
+				{Status: csi.VolumeHealthErrorType(99), Reason: "MultipathLoss", Message: "1 of 4 paths down"},
 			},
 		},
 	}
 	checker.csiControllerServer.SetGetVolumeHealth("1", unknownOnly, nil)
 	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
 
-	patched, abnormal = healthStatusPatched(checker.fakeClient.Actions())
-	assert.True(patched, "recognized condition must clear when only unknown entries remain")
-	assert.False(abnormal, "the clearing patch must not carry conditions")
-	assert.False(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"))
-	assert.Len(drainEvents(checker.eventRecorder), 1, "the event repeats while the driver keeps reporting the entry")
-
-	// Both observations were counted.
-	if got := mustCounterValue(t, reg, healthmetrics.UnknownConditionTotalName, "99"); got != 2 {
-		t.Errorf("unknown condition counter = %v, want 2", got)
+	patches := healthStatusPatches(t, checker.fakeClient.Actions())
+	if assert.Len(patches, 1) && assert.NotNil(patches[0]) {
+		want := []v1.VolumeHealthCondition{{Status: v1.VolumeHealthUnknown, Reason: "MultipathLoss", Message: "1 of 4 paths down"}}
+		assert.Equal(want, patches[0].HealthConditions, "the driver's reason and message must be kept")
+	}
+	assert.True(trackedUnhealthy(checker.pvHealthConditionChecker, mock.DefaultNS, "pvc"), "an Unknown condition is not healthy")
+	assert.Equal(1, gaugeSeriesCount(t, reg), "an Unknown condition is reported like any other adverse condition")
+	if got := mustCounterValue(t, reg, healthmetrics.UnknownConditionTotalName, "99"); got != 1 {
+		t.Errorf("unknown condition counter = %v, want 1", got)
 	}
 }
 
@@ -677,23 +750,6 @@ func mustCounterValue(t *testing.T, reg k8smetrics.KubeRegistry, name, status st
 		}
 	}
 	return 0
-}
-
-func Test_NoEventsWithoutUnknownConditions(t *testing.T) {
-	assert := assert.New(t)
-	checker := createMockPVHealthConditionChecker(t)
-
-	pv := mock.CreatePV(2, "pvc", "pv", mock.DefaultNS, "1", "uid", &mock.BlockVolumeMode, v1.VolumeBound)
-	pvc := mock.CreatePVC(1, 2, "pvc", "uid", mock.DefaultNS, "pv", v1.ClaimBound)
-	assert.Nil(checker.pvInformer.Informer().GetStore().Add(pv))
-	checker.seedPVC(t, pvc)
-
-	_, ctx := ktesting.NewTestContext(t)
-	abnormal := &csi.ControllerGetVolumeHealthResponse{VolumeHealth: mock.AbnormalVolumeHealth("1")}
-	checker.csiControllerServer.SetGetVolumeHealth("1", abnormal, nil)
-	assert.Nil(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
-
-	assert.Empty(drainEvents(checker.eventRecorder), "recognized conditions are reported via status, not events")
 }
 
 // A stale PV can reference a PVC that was deleted and recreated under the
@@ -726,7 +782,7 @@ func Test_MismatchedPVCIsNotPatched(t *testing.T) {
 
 			assert.Error(checker.pvHealthConditionChecker.CheckControllerVolumeHealth(ctx, pv))
 
-			patched, _ := healthStatusPatched(checker.fakeClient.Actions())
+			patched, _ := healthStatusPatched(t, checker.fakeClient.Actions())
 			assert.False(patched, "a mismatched PVC must not be patched")
 		})
 	}
@@ -745,7 +801,7 @@ func Test_PVDeletionClearsStalePVCHealthStatus(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	checker.pvHealthConditionChecker.ClearForDeletedPV(ctx, pv)
 
-	patched, abnormal := healthStatusPatched(checker.fakeClient.Actions())
+	patched, abnormal := healthStatusPatched(t, checker.fakeClient.Actions())
 	assert.True(patched, "the stale health status must be cleared")
 	assert.False(abnormal, "the clearing patch must not carry conditions")
 	assert.Empty(checker.pvHealthConditionChecker.volumes)
@@ -766,7 +822,7 @@ func Test_PVDeletionDoesNotClearRecreatedPVC(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	checker.pvHealthConditionChecker.ClearForDeletedPV(ctx, pv)
 
-	patched, _ := healthStatusPatched(checker.fakeClient.Actions())
+	patched, _ := healthStatusPatched(t, checker.fakeClient.Actions())
 	assert.False(patched, "a recreated PVC must not be touched")
 	assert.Empty(checker.pvHealthConditionChecker.volumes, "the old claim's state must still be dropped")
 }
@@ -788,6 +844,6 @@ func Test_ListSkipsDeletingPV(t *testing.T) {
 	checker.csiControllerServer.SetListVolumeHealth(abnormalOut, nil)
 	assert.Nil(checker.pvHealthConditionChecker.CheckControllerListVolumeHealth(ctx))
 
-	patched, _ := healthStatusPatched(checker.fakeClient.Actions())
+	patched, _ := healthStatusPatched(t, checker.fakeClient.Actions())
 	assert.False(patched, "a deleting PV must not be reconciled")
 }
